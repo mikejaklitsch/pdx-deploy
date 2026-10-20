@@ -1,5 +1,9 @@
 # pdx-deploy
 
+> Part of **[pdx-toolkit](https://github.com/mikejaklitsch/pdx-toolkit)**, developer tooling and AI-agent integration for *Europa Universalis V* modding.
+>
+> **In plain English:** copies the development tree to where the game reads it, incrementally, behind the lint gate.
+
 Deploys a Paradox dev mod to its game-readable location. Development happens in a `.dev-mods/<Name> Development/` source tree that the game never loads; this tool copies the game directories to the deployed mod root that the game actually reads, taking the deploy name from `metadata.json` and stripping a trailing " (Dev)" suffix.
 
 ## Install
