@@ -9,6 +9,7 @@ Usage:
     pdx-deploy /path/to/mod     # deploy specific mod
     pdx-deploy --no-lint        # skip lint checks
     pdx-deploy --full           # wipe the deployed mod and copy everything
+                                # (the pdx-game bridge files stay)
     pdx-deploy --exclude PAT    # leave out files matching PAT (repeatable)
     pdx-deploy --exclude-from F # leave out the patterns in F, one per line
     pdx-deploy lock [path]      # block deploys; make dev game dirs read-only
@@ -19,6 +20,10 @@ An exclude pattern is a glob on the path relative to the mod root, such as
 in_game/common/on_action/* or main_menu/setup. A directory pattern covers
 everything under it. Excluded files are not copied, and their deployed
 copies are removed; the next deploy without the pattern restores them.
+
+A deploy never deletes or overwrites the files that pdx-game writes for its
+live-game bridge (pdx_utilities.constants.BRIDGE_FILES). A running game stops
+reloading a bridge file after it sees a delete.
 """
 
 import fnmatch
@@ -32,6 +37,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from pdx_utilities.constants import BRIDGE_FILES
 
 MOD_DIRS = [".metadata", "in_game", "loading_screen", "main_menu"]
 SKIP_EXTENSIONS = {".md"}
@@ -260,8 +267,9 @@ def run_lint(src):
         if tools_dir in sys.path:
             sys.path.remove(tools_dir)
     except Exception as e:
+        # A lint crash blocks the deploy, so a broken check cannot pass bad files.
         print(f"  LINT ERROR: {e}")
-        return True
+        return False
     if not results:
         print(f"  Lint: all checks passed")
         return True
@@ -330,12 +338,20 @@ def scan_source(mod_root, src_dirs, excludes=()):
     return files
 
 
-def remove_stale(dst, keep):
-    """Delete anything under dst that the current source does not produce."""
+def protected_files(mod_root, dst):
+    """The pdx-game bridge files in dst. The dev tree does not have them.
+    A bridge file that the dev tree has belongs to the mod, so it deploys."""
+    return {rel for rel in BRIDGE_FILES
+            if (dst / rel).is_file() and not (mod_root / rel).exists()}
+
+
+def remove_stale(dst, keep, start=None):
+    """Delete anything under dst (or its subdirectory start) that keep does not name."""
     removed = []
-    if not dst.is_dir():
+    start = start or dst
+    if not start.is_dir():
         return removed
-    for dirpath, dirnames, filenames in os.walk(dst, topdown=False):
+    for dirpath, dirnames, filenames in os.walk(start, topdown=False):
         base = Path(dirpath)
         for f in filenames:
             full = base / f
@@ -347,7 +363,7 @@ def remove_stale(dst, keep):
     return removed
 
 
-def sync_python(mod_root, dst, src_dirs, full, excludes=()):
+def sync_python(mod_root, dst, src_dirs, full, excludes=(), protected=frozenset()):
     """Copy files whose source or deployed copy changed since the last deploy.
 
     Fallback for when robocopy is unavailable. drvfs truncates copied
@@ -356,7 +372,7 @@ def sync_python(mod_root, dst, src_dirs, full, excludes=()):
     """
     src_files = scan_source(mod_root, src_dirs, excludes)
     manifest = {} if full else load_manifest(mod_root, dst)
-    removed = remove_stale(dst, set(src_files) | {METADATA_REL})
+    removed = remove_stale(dst, set(src_files) | {METADATA_REL} | protected)
     changed = []
     for rel, src_st in src_files.items():
         target = dst / rel
@@ -394,11 +410,22 @@ def _win_path(wslpath, path):
     ).stdout.strip()
 
 
-def sync_robocopy(mod_root, dst, src_dirs, tools):
+def sync_robocopy(mod_root, dst, src_dirs, tools, protected=frozenset()):
     """Mirror each game directory with robocopy, which compares size and
     timestamp natively on NTFS instead of stat-ing every file through drvfs."""
     robocopy, wslpath = tools
     changed, removed = [], []
+    # /MIR purges a directory that the source does not have as a whole, and
+    # ignores /XF inside it. So /XD shields the top such directory over each
+    # bridge file, and remove_stale cleans that directory after the copy.
+    shielded = set()
+    for rel in protected:
+        parts = Path(rel).parent.parts
+        for i in range(2, len(parts) + 1):
+            sub = Path(*parts[:i])
+            if not (mod_root / sub).is_dir():
+                shielded.add(sub.as_posix())
+                break
 
     dst.mkdir(parents=True, exist_ok=True)
     for entry in dst.iterdir():
@@ -417,12 +444,18 @@ def sync_robocopy(mod_root, dst, src_dirs, tools):
             win_src = _win_path(wslpath, mod_root / d)
             win_dst = _win_path(wslpath, dst / d)
             excludes = ["*.md"]
+            # A full destination path shields only that file from the purge.
+            excludes += [_win_path(wslpath, dst / rel) for rel in sorted(protected)
+                         if rel.startswith(d + "/")]
+            excluded_dirs = [_win_path(wslpath, dst / sub) for sub in sorted(shielded)
+                             if sub.startswith(d + "/")]
             if d == ".metadata":
                 # Full path, so only the top-level file is excluded; a bare
                 # name would also skip same-named files in subdirectories.
                 excludes.append(win_src + "\\metadata.json")
             cmd = [
                 robocopy, win_src, win_dst, "/MIR", "/XF", *excludes,
+                *(["/XD", *excluded_dirs] if excluded_dirs else []),
                 "/R:1", "/W:1", "/MT:8", "/NJH", "/NJS", "/NP", "/NS",
                 "/NDL", "/FP", f"/UNILOG:{win_log}",
             ]
@@ -444,6 +477,9 @@ def sync_robocopy(mod_root, dst, src_dirs, tools):
                     continue
                 rel = d + path[len(base):].replace("\\", "/")
                 (removed if kind.startswith("*EXTRA") else changed).append(rel)
+
+    for sub in sorted(shielded):
+        removed += remove_stale(dst, protected, start=dst / sub)
 
     # /XF also shields matching destination files from /MIR's purge, so
     # stray .md files in the deployed copy are removed here instead.
@@ -511,27 +547,30 @@ def deploy(mod_root, skip_lint=False, full=False, excludes=()):
         print(f"  WARNING: No game directories found in {mod_root}")
         return None
 
+    protected = protected_files(mod_root, dst)
+    if protected:
+        print(f"  Kept pdx-game bridge files: {len(protected)}")
+
     fallback_name = mod_root.name.removesuffix(" Development")
     fallback_dst = deploy_root / fallback_name
-    stale_dsts = {fallback_dst} if fallback_dst != dst else set()
-    if full:
-        stale_dsts.add(dst)
-    for old_dst in stale_dsts:
-        if old_dst.exists():
-            shutil.rmtree(old_dst)
-            print(f"  Cleaned: {old_dst.name}/")
+    if fallback_dst != dst and fallback_dst.exists():
+        shutil.rmtree(fallback_dst)
+        print(f"  Cleaned: {fallback_dst.name}/")
+    if full and dst.exists():
+        remove_stale(dst, protected)
+        print(f"  Cleaned: {dst.name}/")
 
     # robocopy /XF cannot take a long path list, so excludes use the Python sync
     tools = None if excludes else _robocopy_tools(mod_root, dst)
     if excludes:
         print(f"  Excluding: {', '.join(excludes)}")
     if tools:
-        result = sync_robocopy(mod_root, dst, src_dirs, tools)
+        result = sync_robocopy(mod_root, dst, src_dirs, tools, protected)
         if result is None:
             return None
         changed, removed = result
     else:
-        changed, removed = sync_python(mod_root, dst, src_dirs, full, excludes)
+        changed, removed = sync_python(mod_root, dst, src_dirs, full, excludes, protected)
 
     meta, meta_written = deploy_metadata(mod_root, dst)
     if meta_written:

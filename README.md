@@ -33,6 +33,8 @@ Unless `--no-lint` is passed, pdx-lint runs first and a failing lint aborts the 
 
 Only files that changed are copied. A file is recopied when either the source or the deployed copy differs, so edits made directly in the deployed mod are still overwritten. Files in the deployed mod that no longer exist in the source are removed. The deploy prints what it copied and removed, or "Up to date".
 
+The files that `pdx-game` writes for its live-game bridge (`pdx_utilities.constants.BRIDGE_FILES`) are never removed or overwritten, also with `--full`. A running game stops reloading a bridge file after it sees a delete. A bridge path that the dev tree has (such as a mod's own `eventwindow.gui`) belongs to the mod and deploys as usual.
+
 When the mod lives on a Windows drive (`/mnt/...`), the sync runs through `robocopy.exe /MIR` via WSL interop, which compares files natively on NTFS instead of through the slow drvfs layer. Elsewhere it falls back to a Python sync that keeps a manifest of file stats in `~/.cache/pdx-deploy/manifests/`.
 
 `metadata.json` is written separately with " (Dev)" stripped from the name, and only when the result differs from what is deployed.

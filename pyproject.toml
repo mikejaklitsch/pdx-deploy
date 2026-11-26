@@ -7,6 +7,7 @@ name = "pdx-deploy"
 version = "1.0.0"
 description = "Deploy a Paradox dev mod to its game-readable location"
 requires-python = ">=3.10"
+dependencies = ["pdx-utilities @ git+https://github.com/mikejaklitsch/pdx-utilities.git"]
 
 [project.scripts]
 pdx-deploy = "pdx_deploy.cli:main"
