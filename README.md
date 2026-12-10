@@ -23,11 +23,24 @@ pdx-deploy --no-lint        # skip the lint gate
 pdx-deploy --full           # wipe the deployed mod and copy everything
 pdx-deploy --exclude PAT    # leave out files matching PAT (repeatable)
 pdx-deploy --exclude-from F # leave out the patterns in F, one per line
+pdx-deploy --force          # deploy script_values changes while the game runs
 ```
 
 The mod root is found automatically via its `.metadata/` directory. The deploy target is the parent of `.dev-mods/`, so a source tree at `mod/.dev-mods/My Mod Development/` deploys to `mod/My Mod/`.
 
 Unless `--no-lint` is passed, pdx-lint runs first and a failing lint aborts the deploy.
+
+## Script value guard
+
+A hot reload of any `common/script_values` file hangs a running EU5. A rewrite with the same bytes did it within 6 s on 2026-11-27. A `scripted_triggers` file reloads without a problem.
+
+So before the first write, the deploy finds the files that it would copy or delete under the folders in `RELOAD_HANG_DIRS` (`in_game/common/script_values` and `main_menu/common/script_values`). On the robocopy route, `robocopy /L` lists them and writes nothing. When that list is not empty and `eu5.exe` runs, the deploy copies nothing, lists the files, and exits with code 1:
+
+```
+The game is running. A script value hot reload hangs it. Quit the game, deploy, then relaunch.
+```
+
+`--force` skips the guard. A deploy that changes no script value file runs as usual, also while the game runs. To guard another folder, add it to `RELOAD_HANG_DIRS`.
 
 ## Incremental deploys
 

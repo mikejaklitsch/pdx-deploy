@@ -12,6 +12,7 @@ Usage:
                                 # (the pdx-game bridge files stay)
     pdx-deploy --exclude PAT    # leave out files matching PAT (repeatable)
     pdx-deploy --exclude-from F # leave out the patterns in F, one per line
+    pdx-deploy --force          # deploy script_values changes while the game runs
     pdx-deploy lock [path]      # block deploys; make dev game dirs read-only
     pdx-deploy unlock [path]    # remove the lock and restore write access
     pdx-deploy status [path]    # show lock state
@@ -20,6 +21,11 @@ An exclude pattern is a glob on the path relative to the mod root, such as
 in_game/common/on_action/* or main_menu/setup. A directory pattern covers
 everything under it. Excluded files are not copied, and their deployed
 copies are removed; the next deploy without the pattern restores them.
+
+While eu5.exe runs, a deploy that would copy or delete a file under a
+folder in RELOAD_HANG_DIRS (common/script_values) copies nothing and exits
+with code 1: a script value hot reload hangs the game. --force skips this
+check. A deploy without such files runs as usual.
 
 A deploy never deletes or overwrites the files that pdx-game writes for its
 live-game bridge (pdx_utilities.constants.BRIDGE_FILES). A running game stops
@@ -45,6 +51,10 @@ SKIP_EXTENSIONS = {".md"}
 LOCK_REGISTRY = Path(__file__).resolve().parent.parent / ".deploy-locks.json"
 MANIFEST_DIR = Path.home() / ".cache" / "pdx-deploy" / "manifests"
 LIST_LIMIT = 20
+# Folders whose hot reload hangs a running EU5, relative to the mod root. A rewrite of any
+# script_values file with the same bytes hung the game within 6 s (2026-11-27).
+RELOAD_HANG_DIRS = ["in_game/common/script_values", "main_menu/common/script_values"]
+RELOAD_HANG_MESSAGE = "The game is running. A script value hot reload hangs it. Quit the game, deploy, then relaunch."
 
 
 def load_locks():
@@ -493,6 +503,62 @@ def sync_robocopy(mod_root, dst, src_dirs, tools, protected=frozenset()):
     return changed, removed
 
 
+def robocopy_pending(mod_root, dst, rel_dir, tools):
+    """The files that robocopy /MIR would copy or delete in rel_dir. /L lists them and writes nothing."""
+    robocopy, wslpath = tools
+    win_src, win_dst = _win_path(wslpath, mod_root / rel_dir), _win_path(wslpath, dst / rel_dir)
+    pending = set()
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "robocopy.log"
+        subprocess.run([robocopy, win_src, win_dst, "/MIR", "/L", "/XF", "*.md", "/NJH", "/NJS", "/NP",
+                        "/NS", "/NDL", "/FP", f"/UNILOG:{_win_path(wslpath, log)}"], capture_output=True)
+        text = log.read_text(encoding="utf-16") if log.exists() else ""
+    for line in text.splitlines():
+        fields = [f.strip() for f in line.split("\t") if f.strip()]
+        if len(fields) < 2:
+            continue
+        base = win_dst if fields[0].startswith("*EXTRA") else win_src
+        if fields[-1].lower().startswith(base.lower()):
+            pending.add(rel_dir + fields[-1][len(base):].replace("\\", "/"))
+    return pending
+
+
+def reload_hang_changes(mod_root, dst, full, excludes, tools):
+    """The files under RELOAD_HANG_DIRS that this deploy would copy or delete."""
+    pending = set()
+    manifest = {} if full else load_manifest(mod_root, dst)
+    for rel_dir in RELOAD_HANG_DIRS:
+        if not (mod_root / rel_dir).is_dir() and not (dst / rel_dir).is_dir():
+            continue
+        if tools and not full:
+            pending |= robocopy_pending(mod_root, dst, rel_dir, tools)
+            continue
+        # The same test as sync_python: a file changes unless the manifest matches both sides
+        src_files = scan_source(mod_root, [rel_dir], excludes) if (mod_root / rel_dir).is_dir() else {}
+        for rel, src_st in src_files.items():
+            prev = manifest.get(rel)
+            try:
+                if prev and prev[:2] == _stat_key(src_st) and prev[2:] == _stat_key((dst / rel).stat()):
+                    continue
+            except FileNotFoundError:
+                pass
+            pending.add(rel)
+        if (dst / rel_dir).is_dir():
+            pending |= {p.relative_to(dst).as_posix() for p in (dst / rel_dir).rglob("*")
+                        if p.is_file() and p.relative_to(dst).as_posix() not in src_files}
+    return pending
+
+
+def game_running():
+    # The same filtered tasklist call as pdx-game; it takes about 0.15 s
+    try:
+        out = subprocess.run(["tasklist.exe", "/FI", "IMAGENAME eq eu5.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, cwd="/mnt/c").stdout
+    except FileNotFoundError:
+        return False
+    return '"eu5.exe"' in out.lower()
+
+
 def deploy_metadata(mod_root, dst):
     """Write metadata.json with " (Dev)" stripped, only when it differs."""
     src_file = mod_root / METADATA_REL
@@ -519,7 +585,7 @@ def print_paths(label, paths):
         print(f"    ... and {len(paths) - LIST_LIMIT} more")
 
 
-def deploy(mod_root, skip_lint=False, full=False, excludes=()):
+def deploy(mod_root, skip_lint=False, full=False, excludes=(), force=False):
     deploy_root = find_deploy_root(mod_root)
     if not deploy_root:
         print(f"Error: could not find .dev-mods/ ancestor for {mod_root}")
@@ -547,6 +613,18 @@ def deploy(mod_root, skip_lint=False, full=False, excludes=()):
         print(f"  WARNING: No game directories found in {mod_root}")
         return None
 
+    # robocopy /XF cannot take a long path list, so excludes use the Python sync
+    tools = None if excludes else _robocopy_tools(mod_root, dst)
+
+    # The guard runs before the first write, also before the --full wipe
+    if not force:
+        hang = reload_hang_changes(mod_root, dst, full, excludes, tools)
+        if hang and game_running():
+            print_paths("Script value files that this deploy would change", hang)
+            print(f"  {RELOAD_HANG_MESSAGE}")
+            print("  Nothing was copied. Use --force to deploy anyway.")
+            sys.exit(1)
+
     protected = protected_files(mod_root, dst)
     if protected:
         print(f"  Kept pdx-game bridge files: {len(protected)}")
@@ -560,8 +638,6 @@ def deploy(mod_root, skip_lint=False, full=False, excludes=()):
         remove_stale(dst, protected)
         print(f"  Cleaned: {dst.name}/")
 
-    # robocopy /XF cannot take a long path list, so excludes use the Python sync
-    tools = None if excludes else _robocopy_tools(mod_root, dst)
     if excludes:
         print(f"  Excluding: {', '.join(excludes)}")
     if tools:
@@ -627,10 +703,11 @@ def main():
 
     skip_lint = "--no-lint" in args
     full = "--full" in args
-    args = [a for a in args if a not in ("--no-lint", "--full")]
+    force = "--force" in args
+    args = [a for a in args if a not in ("--no-lint", "--full", "--force")]
 
     mod_root = resolve_mod_root(args)
-    deploy(mod_root, skip_lint=skip_lint, full=full, excludes=excludes)
+    deploy(mod_root, skip_lint=skip_lint, full=full, excludes=excludes, force=force)
 
 
 if __name__ == "__main__":
