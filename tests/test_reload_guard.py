@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from pdx_deploy import cli
@@ -41,7 +43,11 @@ def test_force_deploys_while_the_game_runs(mod, monkeypatch):
 def test_a_deploy_without_script_value_changes_runs_while_the_game_runs(mod, monkeypatch):
     monkeypatch.setattr(cli, "game_running", lambda: False)
     cli.deploy(mod, skip_lint=True)
-    (mod / "in_game/common/scripted_triggers/triggers.txt").write_text("x = 2\n")
+    trig = mod / "in_game/common/scripted_triggers/triggers.txt"
+    trig.write_text("x = 2\n")
+    # The rewrite keeps the size, and it can land in the same clock tick, so move the mtime past the first deploy.
+    st = trig.stat()
+    os.utime(trig, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     monkeypatch.setattr(cli, "game_running", lambda: True)
     cli.deploy(mod, skip_lint=True)
     assert (deployed(mod) / "in_game/common/scripted_triggers/triggers.txt").read_text() == "x = 2\n"
